@@ -95,6 +95,7 @@ static class Program
         catch { }
         FindSteam();
         ReadLuaToolsInfo();
+        if (args != null && args.Any(a => a.Equals("/nokey", StringComparison.OrdinalIgnoreCase))) hubcapKey = "";
 
         if (args != null && args.Length >= 2 && args[0].Equals("/pin", StringComparison.OrdinalIgnoreCase))
         {
