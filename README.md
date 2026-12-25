@@ -20,7 +20,7 @@
    - сколько `.lua` в `Steam\config\stplug-in` с закреплённым `setManifestid` и без, базовая проверка синтаксиса (кавычки/скобки);
    - проверка прав записи в `stplug-in` / `depotcache`, свободного места на диске Steam и расхождения системных часов Windows (по заголовку `Date`);
    - какие игры (с названиями из `.lua` или `appmanifest_<id>.acf`) прямо сейчас падают с `Failed to get manifest request code, 'Access Denied'` в `content_log.txt` (с `/deep` — также в `content_log.previous.txt`).
-4. **Доступность хостов:** `lua.tools`, `api.steamcmd.net`, `hubcapmanifest.com`, `applist.morrenus.xyz`, `api.github.com`, `raw.githubusercontent.com`, `store.steampowered.com`, `db.lua.tools` — напрямую и через системный прокси.
+4. **Доступность хостов:** `lua.tools`, `api.steamcmd.net`, `hubcapmanifest.com`, `applist.morrenus.xyz`, `api.github.com`, `raw.githubusercontent.com`, `store.steampowered.com`, `db.lua.tools` — напрямую и через системный прокси. Для хостов, упавших напрямую, выполняется разбор `DNS → TCP:443 → TLS 1.2` (показывает IP-блок, DPI/SNI, DNS-ошибку или залипание на HTTP/L7).
 5. **Вердикт** простым языком: что именно не так (нет сети/прокси, ключ Hubcap, устаревшие lua и т.д.).
 6. **Авто-починка** найденных игр:
    - есть рабочий Hubcap-ключ → скачивает свежие `lua + .manifest` с Hubcap, кладёт в `stplug-in` и `depotcache`, бэкапит старые lua и предлагает перезапустить Steam;

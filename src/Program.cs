@@ -11,7 +11,9 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -20,7 +22,7 @@ using Microsoft.Win32;
 
 static class Program
 {
-    const string AppTitle = "LuaTools Doctor 1.1";
+    const string AppTitle = "LuaTools Doctor 1.2";
 
     static bool proxyOn;
     static string proxyUrl = "";
@@ -55,8 +57,21 @@ static class Program
 
     static Dictionary<string, HRes> directRes = new Dictionary<string, HRes>();
     static Dictionary<string, HRes> proxyRes = new Dictionary<string, HRes>();
+    static Dictionary<string, ProbeRes> directProbe = new Dictionary<string, ProbeRes>();
 
     static StringBuilder report = new StringBuilder();
+
+    class ProbeRes
+    {
+        public string Ip = "";
+        public bool DnsOk;
+        public long DnsMs;
+        public bool TcpOk;
+        public long TcpMs;
+        public bool TlsOk;
+        public long TlsMs;
+        public string Diagnosis = "";
+    }
 
     class HRes
     {
@@ -875,6 +890,121 @@ static class Program
             W(string.Format("{0,-24} {1,-28} {2}", name, d, p));
         }
         if (!useProxy && proxyOn) W("(системный прокси прописан, но не отвечает - колонка 'через прокси' пропущена)");
+
+        // Разбор причины для хостов, которые не открылись напрямую: DNS -> TCP:443 -> TLS 1.2
+        List<int> failedDirect = new List<int>();
+        for (int i = 0; i < n; i++)
+        {
+            string name = hosts[i, 0];
+            if (!directRes[name].Ok) failedDirect.Add(i);
+        }
+        if (failedDirect.Count > 0)
+        {
+            List<Task> pTasks = new List<Task>();
+            foreach (int idx in failedDirect)
+            {
+                string name = hosts[idx, 0];
+                string host = new Uri(hosts[idx, 1]).Host;
+                pTasks.Add(Task.Factory.StartNew(() =>
+                {
+                    ProbeRes pr = ProbeHostDirect(host);
+                    lock (directProbe) { directProbe[name] = pr; }
+                }));
+            }
+            Task.WaitAll(pTasks.ToArray());
+
+            W("");
+            W("Разбор сбоев напрямую (DNS -> TCP:443 -> TLS 1.2):");
+            foreach (int idx in failedDirect)
+            {
+                string name = hosts[idx, 0];
+                if (!directProbe.ContainsKey(name)) continue;
+                ProbeRes pr = directProbe[name];
+                string dnsPart = pr.DnsOk ? "OK(" + pr.DnsMs + "мс, " + pr.Ip + ")" : "FAIL";
+                string tcpPart = !pr.DnsOk ? "-" : (pr.TcpOk ? "OK(" + pr.TcpMs + "мс)" : "FAIL(" + pr.TcpMs + "мс)");
+                string tlsPart = !pr.TcpOk ? "-" : (pr.TlsOk ? "OK(" + pr.TlsMs + "мс)" : "FAIL(" + pr.TlsMs + "мс)");
+                W(string.Format("  {0,-24} DNS:{1}  TCP:{2}  TLS:{3}  => {4}", name, dnsPart, tcpPart, tlsPart, pr.Diagnosis));
+            }
+        }
+    }
+
+    static ProbeRes ProbeHostDirect(string host)
+    {
+        ProbeRes pr = new ProbeRes();
+        Stopwatch sw = Stopwatch.StartNew();
+        try
+        {
+            IPAddress[] addrs = Dns.GetHostAddresses(host);
+            sw.Stop();
+            pr.DnsMs = sw.ElapsedMilliseconds;
+            IPAddress pick = addrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addrs.FirstOrDefault();
+            if (pick != null)
+            {
+                pr.DnsOk = true;
+                pr.Ip = pick.ToString();
+            }
+        }
+        catch
+        {
+            sw.Stop();
+            pr.DnsMs = sw.ElapsedMilliseconds;
+        }
+        if (!pr.DnsOk)
+        {
+            pr.Diagnosis = "DNS-ошибка (не резолвится)";
+            return pr;
+        }
+
+        sw = Stopwatch.StartNew();
+        using (TcpClient c = new TcpClient())
+        {
+            try
+            {
+                IAsyncResult ar = c.BeginConnect(host, 443, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(3000, false))
+                {
+                    sw.Stop();
+                    pr.TcpMs = sw.ElapsedMilliseconds;
+                    pr.Diagnosis = "TCP:443 таймаут (блок по IP?)";
+                    return pr;
+                }
+                c.EndConnect(ar);
+                sw.Stop();
+                pr.TcpMs = sw.ElapsedMilliseconds;
+                pr.TcpOk = true;
+            }
+            catch
+            {
+                sw.Stop();
+                pr.TcpMs = sw.ElapsedMilliseconds;
+                pr.Diagnosis = "TCP:443 сброс/отказ (блок по IP?)";
+                return pr;
+            }
+
+            sw = Stopwatch.StartNew();
+            try
+            {
+                using (SslStream ssl = new SslStream(c.GetStream(), false))
+                {
+                    ssl.ReadTimeout = 3500;
+                    ssl.WriteTimeout = 3500;
+                    ssl.AuthenticateAsClient(host, null, (SslProtocols)3072, false);
+                    sw.Stop();
+                    pr.TlsMs = sw.ElapsedMilliseconds;
+                    pr.TlsOk = true;
+                }
+            }
+            catch
+            {
+                sw.Stop();
+                pr.TlsMs = sw.ElapsedMilliseconds;
+                pr.Diagnosis = "TLS/SNI сбой (DPI-фильтр?)";
+                return pr;
+            }
+        }
+
+        pr.Diagnosis = "HTTP/L7 таймаут (DNS+TCP+TLS живы)";
+        return pr;
     }
 
     static string FmtRes(HRes r)
