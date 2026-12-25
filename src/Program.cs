@@ -20,7 +20,7 @@ using Microsoft.Win32;
 
 static class Program
 {
-    const string AppTitle = "LuaTools Doctor 1.0";
+    const string AppTitle = "LuaTools Doctor 1.1";
 
     static bool proxyOn;
     static string proxyUrl = "";
@@ -29,17 +29,24 @@ static class Program
     static string plugDir = "";
     static string depotDir = "";
     static string logPath = "";
+    static string prevLogPath = "";
     static string settingsPath = "";
     static string hubcapKey = "";
     static string luatoolsVer = "";
     static string hubcapStatus = "не проверен";
     static string curlExe = "";
     static bool hubcapKeyOk;
+    static bool dryRun;
+    static bool deepLog;
+    static HashSet<string> onlyApps = new HashSet<string>();
     static List<string> brokenApps = new List<string>();
     static Dictionary<string, string> appNames = new Dictionary<string, string>();
     static int luaTotal;
     static int luaPinned;
     static int luaUnpinned;
+    static int luaSyntaxWarnings;
+    static double? maxClockSkewMin;
+    static string clockSkewHost = "";
     static List<string> vpnProcs = new List<string>();
     static List<string> tunAdapters = new List<string>();
     static List<int> openPorts = new List<int>();
@@ -79,11 +86,31 @@ static class Program
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
         try { Console.Title = AppTitle; } catch { }
-        try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+        try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
         bool autoFix = args != null && args.Any(a => a.Equals("/fix", StringComparison.OrdinalIgnoreCase));
         bool noFix = args != null && args.Any(a => a.Equals("/nofix", StringComparison.OrdinalIgnoreCase));
+        dryRun = args != null && args.Any(a => a.Equals("/dry-run", StringComparison.OrdinalIgnoreCase));
+        deepLog = args != null && args.Any(a => a.Equals("/deep", StringComparison.OrdinalIgnoreCase));
+        if (args != null)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i].Equals("/only", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    foreach (string part in args[i + 1].Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        string id = part.Trim();
+                        if (Regex.IsMatch(id, @"^\d+$")) onlyApps.Add(id);
+                    }
+                    i++;
+                }
+            }
+        }
 
         W(AppTitle + "   " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+        if (dryRun) Warn("Режим /dry-run: файлы не изменяются, Steam не перезапускается.");
+        if (deepLog) W("Режим /deep: проверяются content_log.txt и content_log.previous.txt.");
+        if (onlyApps.Count > 0) W("Фильтр /only: " + string.Join(", ", onlyApps.ToArray()));
         W("");
 
         ReadProxySettings();
@@ -97,12 +124,21 @@ static class Program
         ReadLuaToolsInfo();
         if (args != null && args.Any(a => a.Equals("/nokey", StringComparison.OrdinalIgnoreCase))) hubcapKey = "";
 
+        if (args != null && args.Length >= 1 && args[0].Equals("/rollback", StringComparison.OrdinalIgnoreCase))
+        {
+            string targetId = args.Length >= 2 && Regex.IsMatch(args[1], @"^\d+$") ? args[1] : null;
+            RollbackBackups(targetId);
+            SaveReport();
+            Console.Write("Готово. Enter...");
+            try { Console.ReadLine(); } catch { }
+            return;
+        }
+
         if (args != null && args.Length >= 2 && args[0].Equals("/pin", StringComparison.OrdinalIgnoreCase))
         {
-            string e0 = "";
-            try { e0 = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location); } catch { }
-            string bd = Path.Combine(string.IsNullOrEmpty(e0) ? Path.GetTempPath() : e0, "backups");
+            string bd = GetBackupDir();
             PinInstalledBuild(args[1], bd);
+            SaveReport();
             Console.Write("Готово. Enter...");
             try { Console.ReadLine(); } catch { }
             return;
@@ -132,7 +168,7 @@ static class Program
             string mode = hubcapKeyOk
                 ? "скачать свежие lua + manifest с Hubcap"
                 : "закрепить текущий установленный билд (Hubcap-ключ не нужен)";
-            bool go = autoFix;
+            bool go = autoFix || dryRun;
             if (!go)
             {
                 Console.Write("Починить найденные игры сейчас (" + mode + ")? [Y/n]: ");
@@ -208,6 +244,63 @@ static class Program
         plugDir = Path.Combine(steamDir, @"config\stplug-in");
         depotDir = Path.Combine(steamDir, "depotcache");
         logPath = Path.Combine(steamDir, @"logs\content_log.txt");
+        prevLogPath = Path.Combine(steamDir, @"logs\content_log.previous.txt");
+    }
+
+    static string GetBackupDir()
+    {
+        string exeDir = "";
+        try { exeDir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location); } catch { }
+        if (string.IsNullOrEmpty(exeDir)) exeDir = Environment.CurrentDirectory;
+        return Path.Combine(exeDir, "backups");
+    }
+
+    static string GetAppDisplay(string appId)
+    {
+        string nm = "";
+        if (appNames.ContainsKey(appId) && !string.IsNullOrEmpty(appNames[appId]))
+            nm = appNames[appId];
+        else
+            nm = ResolveAppName(appId);
+        return string.IsNullOrEmpty(nm) ? appId : appId + " (" + nm + ")";
+    }
+
+    static string ResolveAppName(string appId)
+    {
+        try
+        {
+            string lua = Path.Combine(plugDir, appId + ".lua");
+            if (File.Exists(lua))
+            {
+                foreach (string h in File.ReadAllLines(lua).Take(6))
+                {
+                    Match mm = Regex.Match(h, @"^--\s+\d+\s+-\s+(.+)$");
+                    if (mm.Success)
+                    {
+                        string nm = mm.Groups[1].Value.Trim();
+                        appNames[appId] = nm;
+                        return nm;
+                    }
+                }
+            }
+        }
+        catch { }
+        try
+        {
+            string acf = FindAppManifest(appId);
+            if (acf != null && File.Exists(acf))
+            {
+                Match mn = Regex.Match(File.ReadAllText(acf), "\"name\"\\s*\"([^\"]+)\"");
+                if (mn.Success)
+                {
+                    string nm = mn.Groups[1].Value.Trim();
+                    appNames[appId] = nm;
+                    return nm;
+                }
+            }
+        }
+        catch { }
+        return "";
     }
 
     static void ReadLuaToolsInfo()
@@ -480,6 +573,7 @@ static class Program
                 {
                     r.Code = (int)resp.StatusCode;
                     r.Ok = true;
+                    CheckServerClock(resp.Headers["Date"], url);
                     using (Stream s = resp.GetResponseStream())
                     using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
                         r.Body = sr.ReadToEnd();
@@ -492,6 +586,7 @@ static class Program
                     HttpWebResponse wr = (HttpWebResponse)we.Response;
                     r.Code = (int)wr.StatusCode;
                     r.Ok = true;
+                    CheckServerClock(wr.Headers["Date"], url);
                     try
                     {
                         using (Stream s = wr.GetResponseStream())
@@ -567,6 +662,83 @@ static class Program
         hubcapStatus = info;
     }
 
+    static void CheckServerClock(string dateHeader, string url)
+    {
+        if (string.IsNullOrEmpty(dateHeader)) return;
+        try
+        {
+            DateTimeOffset srvTime;
+            if (!DateTimeOffset.TryParse(dateHeader, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out srvTime))
+                return;
+            double skewMin = Math.Abs((DateTimeOffset.UtcNow - srvTime.ToUniversalTime()).TotalMinutes);
+            lock (directRes)
+            {
+                if (!maxClockSkewMin.HasValue || skewMin > maxClockSkewMin.Value)
+                {
+                    maxClockSkewMin = skewMin;
+                    try { clockSkewHost = new Uri(url).Host; } catch { clockSkewHost = url; }
+                }
+            }
+        }
+        catch { }
+    }
+
+    static bool CheckDirWritable(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return false;
+            string probe = Path.Combine(dir, ".ltdoctor_probe_" + Guid.NewGuid().ToString("N"));
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    static bool CheckLuaSyntaxSimple(string text, out string reason)
+    {
+        reason = "";
+        int parens = 0;
+        string[] lines = text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            bool inStr = false;
+            char q = '\0';
+            for (int j = 0; j < line.Length; j++)
+            {
+                char ch = line[j];
+                if (inStr)
+                {
+                    if (ch == '\\' && j + 1 < line.Length) { j++; continue; }
+                    if (ch == q) inStr = false;
+                    continue;
+                }
+                if (ch == '-' && j + 1 < line.Length && line[j + 1] == '-') break;
+                if (ch == '"' || ch == '\'') { inStr = true; q = ch; continue; }
+                if (ch == '(') parens++;
+                else if (ch == ')') parens--;
+            }
+            if (inStr)
+            {
+                reason = "незакрытая кавычка в строке " + (i + 1);
+                return false;
+            }
+            if (parens < 0)
+            {
+                reason = "лишняя ')' в строке " + (i + 1);
+                return false;
+            }
+        }
+        if (parens != 0)
+        {
+            reason = "несбалансированные скобки (diff=" + parens + ")";
+            return false;
+        }
+        return true;
+    }
+
     static void CheckLuas()
     {
         W("Steam: " + (Directory.Exists(steamDir) ? steamDir : "НЕ НАЙДЕН"));
@@ -579,6 +751,20 @@ static class Program
         {
             try { Directory.CreateDirectory(depotDir); } catch { }
         }
+        if (!CheckDirWritable(plugDir)) Err("  нет прав на запись в " + plugDir);
+        if (!CheckDirWritable(depotDir)) Err("  нет прав на запись в " + depotDir);
+        try
+        {
+            DriveInfo di = new DriveInfo(Path.GetPathRoot(steamDir));
+            if (di.IsReady)
+            {
+                double freeGb = di.AvailableFreeSpace / 1073741824.0;
+                if (freeGb < 2.0) Warn("  мало свободного места на " + di.Name + " — " + freeGb.ToString("0.0") + " ГБ");
+                else W("  свободно на диске " + di.Name + " " + freeGb.ToString("0.0") + " ГБ");
+            }
+        }
+        catch { }
+
         string[] luas = Directory.GetFiles(plugDir, "*.lua");
         luaTotal = luas.Length;
         foreach (string f in luas)
@@ -588,67 +774,70 @@ static class Program
                 string t = File.ReadAllText(f);
                 bool pinned = Regex.IsMatch(t, @"(?m)^\s*setManifestid\s*\(");
                 if (pinned) luaPinned++; else luaUnpinned++;
+                string badReason;
+                if (!CheckLuaSyntaxSimple(t, out badReason))
+                {
+                    luaSyntaxWarnings++;
+                    if (luaSyntaxWarnings <= 5) Warn("  возможная ошибка синтаксиса в " + Path.GetFileName(f) + ": " + badReason);
+                }
             }
             catch { }
         }
         W("lua-файлов в stplug-in: " + luaTotal + "  (манифест закреплён: " + luaPinned + ", НЕ закреплён: " + luaUnpinned + ")");
+        if (luaSyntaxWarnings > 5) Warn("  ...и ещё " + (luaSyntaxWarnings - 5) + " файлов с подозрительным синтаксисом.");
         if (luaUnpinned > 0)
             Warn("  " + luaUnpinned + " lua без setManifestid - именно они ловят 'НЕИЗВЕСТНАЯ ОШИБКА' при выходе нового билда.");
 
-        // текущая сессия Steam
-        if (!File.Exists(logPath))
+        List<string> logsToScan = new List<string>();
+        if (deepLog && File.Exists(prevLogPath)) logsToScan.Add(prevLogPath);
+        if (File.Exists(logPath)) logsToScan.Add(logPath);
+        if (logsToScan.Count == 0)
         {
             Warn("content_log.txt не найден: " + logPath);
             return;
         }
-        string[] all;
-        try
-        {
-            all = ReadAllLinesShared(logPath);
-        }
-        catch { Warn("Не удалось прочитать content_log.txt (Steam занят?)"); return; }
 
-        int start = 0;
-        for (int i = all.Length - 1; i >= 0; i--)
-        {
-            if (all[i].Contains("] Client version:")) { start = i; break; }
-        }
         HashSet<string> seen = new HashSet<string>();
-        for (int i = start; i < all.Length; i++)
+        foreach (string lp in logsToScan)
         {
-            Match m = Regex.Match(all[i], @"BYldRequestDepotManifest\(App:\s*(\d+),.*Failed to get manifest request code");
-            if (m.Success)
+            string[] all;
+            try { all = ReadAllLinesShared(lp); }
+            catch { Warn("Не удалось прочитать " + Path.GetFileName(lp) + " (Steam занят?)"); continue; }
+
+            int start = 0;
+            if (!deepLog || lp == logPath)
             {
-                string id = m.Groups[1].Value;
-                if (seen.Contains(id)) continue;
-                seen.Add(id);
-                string lua = Path.Combine(plugDir, id + ".lua");
-                if (File.Exists(lua))
+                for (int i = all.Length - 1; i >= 0; i--)
                 {
-                    brokenApps.Add(id);
-                    string nm = "";
-                    try
+                    if (all[i].Contains("] Client version:")) { start = i; break; }
+                }
+            }
+            for (int i = start; i < all.Length; i++)
+            {
+                Match m = Regex.Match(all[i], @"BYldRequestDepotManifest\(App:\s*(\d+),.*Failed to get manifest request code");
+                if (m.Success)
+                {
+                    string id = m.Groups[1].Value;
+                    if (onlyApps.Count > 0 && !onlyApps.Contains(id)) continue;
+                    if (seen.Contains(id)) continue;
+                    seen.Add(id);
+                    string lua = Path.Combine(plugDir, id + ".lua");
+                    if (File.Exists(lua))
                     {
-                        string[] head = File.ReadAllLines(lua).Take(4).ToArray();
-                        foreach (string h in head)
-                        {
-                            Match mm = Regex.Match(h, @"^--\s+\d+\s+-\s+(.+)$");
-                            if (mm.Success) { nm = mm.Groups[1].Value.Trim(); break; }
-                        }
+                        brokenApps.Add(id);
+                        ResolveAppName(id);
                     }
-                    catch { }
-                    appNames[id] = nm;
                 }
             }
         }
         if (brokenApps.Count > 0)
         {
-            Err("Игры с ошибкой загрузки манифеста в текущей сессии Steam (" + brokenApps.Count + "):");
-            foreach (string id in brokenApps) W("    " + id + "  " + (appNames.ContainsKey(id) ? appNames[id] : ""));
+            Err("Игры с ошибкой загрузки манифеста (" + (deepLog ? "включая предыдущую сессию" : "текущая сессия Steam") + ", " + brokenApps.Count + "):");
+            foreach (string id in brokenApps) W("    " + GetAppDisplay(id));
         }
         else
         {
-            Ok("Активных ошибок 'Failed to get manifest request code' в текущей сессии Steam нет.");
+            Ok("Активных ошибок 'Failed to get manifest request code' " + (deepLog ? "в логах Steam" : "в текущей сессии Steam") + " нет.");
         }
     }
 
@@ -754,10 +943,16 @@ static class Program
         else if (vpnProcs.Count > 0) W("VPN/прокси-процессы есть (" + string.Join(", ", vpnProcs.ToArray()) + "), но TUN-интерфейса нет (работает только как системный прокси).");
         else W("VPN/прокси-клиент не обнаружен.");
 
+        if (maxClockSkewMin.HasValue && maxClockSkewMin.Value > 5.0)
+        {
+            Warn("Системные часы расходятся с " + clockSkewHost + " на " + maxClockSkewMin.Value.ToString("0") + " мин — проверь дату/время Windows (может ломать TLS/HTTPS).");
+        }
+
         W("");
         W("LuaTools: " + (luatoolsVer != "" ? "v" + luatoolsVer : "не установлен") +
           " | Hubcap: " + hubcapStatus +
           " | lua: " + luaPinned + "/" + luaTotal + " закреплены" +
+          (luaSyntaxWarnings > 0 ? " (синтаксис? " + luaSyntaxWarnings + ")" : "") +
           " | ошибок в Steam: " + brokenApps.Count);
 
         if (brokenApps.Count > 0)
@@ -889,6 +1084,11 @@ static class Program
         if (pinned == 0) return false;
         if (lua != orig)
         {
+            if (dryRun)
+            {
+                Warn("[" + GetAppDisplay(appId) + "] [dry-run] обновил бы setManifestid в " + luaPath + " (депо: " + pinned + ")");
+                return true;
+            }
             try
             {
                 if (!Directory.Exists(backupDir)) Directory.CreateDirectory(backupDir);
@@ -896,22 +1096,123 @@ static class Program
             }
             catch { }
             File.WriteAllText(luaPath, lua, new UTF8Encoding(false));
-            Ok("[" + appId + "] закреплён установленный билд в " + luaPath);
+            Ok("[" + GetAppDisplay(appId) + "] закреплён установленный билд в " + luaPath);
         }
         else
         {
-            Ok("[" + appId + "] уже закреплён.");
+            Ok("[" + GetAppDisplay(appId) + "] уже закреплён.");
         }
         return true;
     }
 
+    static int ExtractArchiveSafe(string zipPath, string destDir, out int nLua, out int nMan, string backupDir)
+    {
+        nLua = 0;
+        nMan = 0;
+        string fullDest = Path.GetFullPath(destDir);
+        if (!fullDest.EndsWith(Path.DirectorySeparatorChar.ToString()))
+            fullDest += Path.DirectorySeparatorChar;
+        using (ZipArchive archive = ZipFile.OpenRead(zipPath))
+        {
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                if (string.IsNullOrEmpty(entry.Name)) continue;
+                string ext = Path.GetExtension(entry.Name).ToLowerInvariant();
+                if (ext != ".lua" && ext != ".manifest") continue;
+                string safeName = Path.GetFileName(entry.Name);
+                if (string.IsNullOrEmpty(safeName) || safeName.Contains("..")) continue;
+                string extracted = Path.GetFullPath(Path.Combine(fullDest, safeName));
+                if (!extracted.StartsWith(fullDest, StringComparison.OrdinalIgnoreCase)) continue;
+                if (dryRun)
+                {
+                    if (ext == ".lua") nLua++;
+                    else if (ext == ".manifest") nMan++;
+                    continue;
+                }
+                entry.ExtractToFile(extracted, true);
+                if (ext == ".lua")
+                {
+                    string dst = Path.Combine(plugDir, safeName);
+                    if (File.Exists(dst))
+                    {
+                        try { File.Copy(dst, Path.Combine(backupDir, Path.GetFileNameWithoutExtension(safeName) + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".lua"), true); } catch { }
+                    }
+                    File.Copy(extracted, dst, true);
+                    nLua++;
+                }
+                else if (ext == ".manifest")
+                {
+                    string dst = Path.Combine(depotDir, safeName);
+                    File.Copy(extracted, dst, true);
+                    nMan++;
+                }
+            }
+        }
+        return nLua + nMan;
+    }
+
+    static void RollbackBackups(string targetAppId)
+    {
+        string backupDir = GetBackupDir();
+        if (!Directory.Exists(backupDir))
+        {
+            Err("Папка бэкапов не найдена: " + backupDir);
+            return;
+        }
+        string[] files = Directory.GetFiles(backupDir, "*.lua");
+        if (files.Length == 0)
+        {
+            Warn("В " + backupDir + " нет сохранённых .lua бэкапов.");
+            return;
+        }
+        Dictionary<string, string> latest = new Dictionary<string, string>();
+        foreach (string f in files)
+        {
+            string name = Path.GetFileNameWithoutExtension(f);
+            Match m = Regex.Match(name, @"^(\d+)_(\d{8}_\d{6})$");
+            if (!m.Success) continue;
+            string id = m.Groups[1].Value;
+            if (!string.IsNullOrEmpty(targetAppId) && id != targetAppId) continue;
+            if (!latest.ContainsKey(id) || string.CompareOrdinal(Path.GetFileName(f), Path.GetFileName(latest[id])) > 0)
+                latest[id] = f;
+        }
+        if (latest.Count == 0)
+        {
+            Warn(string.IsNullOrEmpty(targetAppId) ? "Подходящих бэкапов не найдено." : "Бэкапов для AppID " + targetAppId + " не найдено.");
+            return;
+        }
+        int restored = 0;
+        foreach (KeyValuePair<string, string> kv in latest)
+        {
+            string dst = Path.Combine(plugDir, kv.Key + ".lua");
+            if (dryRun)
+            {
+                Warn("[" + GetAppDisplay(kv.Key) + "] [dry-run] восстановил бы из " + Path.GetFileName(kv.Value));
+            }
+            else
+            {
+                try
+                {
+                    File.Copy(kv.Value, dst, true);
+                    Ok("[" + GetAppDisplay(kv.Key) + "] восстановлен из " + Path.GetFileName(kv.Value));
+                    restored++;
+                }
+                catch (Exception ex)
+                {
+                    Err("[" + GetAppDisplay(kv.Key) + "] ошибка восстановления: " + ex.Message);
+                }
+            }
+        }
+        if (!dryRun && restored > 0) Ok("Восстановлено файлов: " + restored + ". Перезапусти Steam для применения.");
+    }
+
     static void FixApps()
     {
-        string exeDir = "";
-        try { exeDir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location); } catch { }
-        if (string.IsNullOrEmpty(exeDir)) exeDir = Environment.CurrentDirectory;
-        string backupDir = Path.Combine(exeDir, "backups");
-        try { if (!Directory.Exists(backupDir)) Directory.CreateDirectory(backupDir); } catch { }
+        string backupDir = GetBackupDir();
+        if (!dryRun)
+        {
+            try { if (!Directory.Exists(backupDir)) Directory.CreateDirectory(backupDir); } catch { }
+        }
 
         bool useProxy = proxyOn && IsProxyAlive();
         int fixedOk = 0; int failed = 0;
@@ -920,20 +1221,20 @@ static class Program
             W("");
             if (hubcapKeyOk)
             {
-                W("[" + appId + "] Запрашиваю Hubcap...");
+                W("[" + GetAppDisplay(appId) + "] Запрашиваю Hubcap...");
                 string url = "https://hubcapmanifest.com/api/v1/manifest/" + appId;
                 int code = 0; string err = "";
                 byte[] data = FetchArchive(url, useProxy, out code, out err);
                 bool done = false;
                 if (data == null)
                 {
-                    Err("[" + appId + "] Hubcap: " + (code > 0 ? "HTTP " + code : "FAIL " + err));
+                    Err("[" + GetAppDisplay(appId) + "] Hubcap: " + (code > 0 ? "HTTP " + code : "FAIL " + err));
                     if (code == 401) Warn("    Ключ Hubcap не принят (просрочен/неверный).");
                     if (code == 429 || code == 403) Warn("    Лимит запросов Hubcap исчерпан или нет доступа к игре.");
                 }
                 else if (data.Length < 100 || data[0] != 0x50 || data[1] != 0x4B)
                 {
-                    Err("[" + appId + "] Ответ Hubcap не похож на ZIP-архив.");
+                    Err("[" + GetAppDisplay(appId) + "] Ответ Hubcap не похож на ZIP-архив.");
                 }
                 else
                 {
@@ -944,37 +1245,23 @@ static class Program
                         string zip = Path.Combine(tmp, "m.zip");
                         File.WriteAllBytes(zip, data);
                         string ext = Path.Combine(tmp, "x");
-                        ZipFile.ExtractToDirectory(zip, ext);
-                        int nLua = 0; int nMan = 0;
-                        foreach (string f in Directory.GetFiles(ext, "*.lua", SearchOption.AllDirectories))
-                        {
-                            string dst = Path.Combine(plugDir, Path.GetFileName(f));
-                            if (File.Exists(dst))
-                            {
-                                try { File.Copy(dst, Path.Combine(backupDir, Path.GetFileNameWithoutExtension(f) + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".lua"), true); } catch { }
-                            }
-                            File.Copy(f, dst, true);
-                            nLua++;
-                        }
-                        foreach (string f in Directory.GetFiles(ext, "*.manifest", SearchOption.AllDirectories))
-                        {
-                            string dst = Path.Combine(depotDir, Path.GetFileName(f));
-                            File.Copy(f, dst, true);
-                            nMan++;
-                        }
+                        Directory.CreateDirectory(ext);
+                        int nLua; int nMan;
+                        ExtractArchiveSafe(zip, ext, out nLua, out nMan, backupDir);
                         if (nLua > 0)
                         {
-                            Ok("[" + appId + "] установлено: lua=" + nLua + ", manifest=" + nMan);
+                            if (dryRun) Warn("[" + GetAppDisplay(appId) + "] [dry-run] установил бы: lua=" + nLua + ", manifest=" + nMan);
+                            else Ok("[" + GetAppDisplay(appId) + "] установлено: lua=" + nLua + ", manifest=" + nMan);
                             done = true;
                         }
                         else
                         {
-                            Err("[" + appId + "] В архиве Hubcap нет .lua.");
+                            Err("[" + GetAppDisplay(appId) + "] В архиве Hubcap нет .lua.");
                         }
                     }
                     catch (Exception ex)
                     {
-                        Err("[" + appId + "] Ошибка распаковки/записи: " + ex.Message);
+                        Err("[" + GetAppDisplay(appId) + "] Ошибка распаковки/записи: " + ex.Message);
                     }
                     finally
                     {
@@ -982,18 +1269,23 @@ static class Program
                     }
                 }
                 if (done) { fixedOk++; continue; }
-                Warn("[" + appId + "] Пробую запасной способ: закрепить текущий установленный билд (без Hubcap)...");
+                Warn("[" + GetAppDisplay(appId) + "] Пробую запасной способ: закрепить текущий установленный билд (без Hubcap)...");
                 if (PinInstalledBuild(appId, backupDir)) fixedOk++; else failed++;
             }
             else
             {
-                W("[" + appId + "] Hubcap-ключа нет: закрепляю текущий установленный билд (ошибка уйдёт, версия останется текущей)...");
+                W("[" + GetAppDisplay(appId) + "] Hubcap-ключа нет: закрепляю текущий установленный билд (ошибка уйдёт, версия останется текущей)...");
                 if (PinInstalledBuild(appId, backupDir)) fixedOk++; else failed++;
             }
         }
         W("");
         if (fixedOk > 0)
         {
+            if (dryRun)
+            {
+                Warn("[dry-run] Было бы исправлено игр: " + fixedOk + (failed > 0 ? ", с ошибками: " + failed : "") + ". Изменения не записывались.");
+                return;
+            }
             Ok("Исправлено игр: " + fixedOk + (failed > 0 ? ", с ошибками: " + failed : ""));
             Console.Write("Перезапустить Steam сейчас, чтобы применить? [Y/n]: ");
             string ans = Console.ReadLine();
